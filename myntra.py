@@ -3,7 +3,7 @@ import pandas as pd
 import io
 
 # Page Configuration
-st.set_page_config(page_title="Aavoni Myntra Smart P&L", layout="wide")
+st.set_page_config(page_title="Aavoni Smart Myntra Tool", layout="wide")
 
 st.title("Aavoni Myntra Smart P&L & Return Analyzer 🚀")
 st.markdown("---")
@@ -13,7 +13,7 @@ st.sidebar.header("Bulk Upload")
 uploaded_files = st.file_uploader("Saari 6 files (Flow, SKU, Settlements) ek saath yahan daalein", 
                                   type=['csv'], accept_multiple_files=True)
 
-# Fixed Cost Logic (As per your inputs)
+# Fixed Cost Logic
 def get_sku_cost(sku_name):
     sku = str(sku_name).upper()
     if sku.startswith('HF'):
@@ -29,28 +29,22 @@ if st.button("Generate Smart Analysis"):
         fwd_list = []
         rev_list = []
 
-        # --- SMART FILE DETECTION LOGIC ---
+        # --- SMART FILE DETECTION ---
         for file in uploaded_files:
             df = pd.read_csv(file)
             cols = [c.strip().lower() for c in df.columns]
             
-            # Flow Report (Main Base)
             if 'sale_order_code' in cols:
                 flow_df = df
                 st.sidebar.success(f"✅ Flow Report: {file.name}")
-            
-            # SKU Mapping (MDirect Report)
             elif 'seller sku code' in cols and 'total_actual_settlement' not in cols:
                 sku_df = df
                 st.sidebar.success(f"✅ SKU Report: {file.name}")
-            
-            # Settlement Reports (Forward vs Reverse)
             elif 'total_actual_settlement' in cols:
-                avg_val = df['total_actual_settlement'].mean()
+                # Type conversion to avoid errors during mean calculation
+                temp_val = pd.to_numeric(df['total_actual_settlement'], errors='coerce').mean()
                 fname = file.name.lower()
-                
-                # Check if it's Reverse (Negative values or 'return'/'reverse' in name)
-                if 'reverse' in fname or 'return' in fname or avg_val < 0:
+                if 'reverse' in fname or 'return' in fname or (temp_val is not None and temp_val < 0):
                     rev_list.append(df)
                     st.sidebar.warning(f"🔄 Reverse File: {file.name}")
                 else:
@@ -59,34 +53,38 @@ if st.button("Generate Smart Analysis"):
 
         # --- DATA PROCESSING ---
         if flow_df is not None and sku_df is not None:
-            # 1. Merge SKU details into Flow
+            # Merge SKU details
             final = pd.merge(flow_df, sku_df[['order release id', 'seller sku code']], 
                             left_on='sale_order_code', right_on='order release id', how='left')
 
-            # 2. Combine and Group Settlements
+            # Combine Settlements
             fwd_combined = pd.concat(fwd_list, ignore_index=True) if fwd_list else pd.DataFrame(columns=['order_release_id', 'total_actual_settlement'])
             rev_combined = pd.concat(rev_list, ignore_index=True) if rev_list else pd.DataFrame(columns=['order_release_id', 'total_actual_settlement'])
 
             fwd_sum = fwd_combined.groupby('order_release_id')['total_actual_settlement'].sum().reset_index()
             rev_sum = rev_combined.groupby('order_release_id')['total_actual_settlement'].sum().reset_index()
 
-            # 3. Merge Settlements with Flow Base
+            # Merge Settlements
             final = pd.merge(final, fwd_sum, left_on='sale_order_code', right_on='order_release_id', how='left')
             final.rename(columns={'total_actual_settlement': 'Forward_Amt'}, inplace=True)
             
             final = pd.merge(final, rev_sum, left_on='sale_order_code', right_on='order_release_id', how='left')
             final.rename(columns={'total_actual_settlement': 'Reverse_Amt'}, inplace=True)
 
-            final.fillna(0, inplace=True)
+            # --- FIX: SAFE FILLNA LOGIC (No TypeError) ---
+            final['Forward_Amt'] = pd.to_numeric(final['Forward_Amt'], errors='coerce').fillna(0)
+            final['Reverse_Amt'] = pd.to_numeric(final['Reverse_Amt'], errors='coerce').fillna(0)
+            final['seller sku code'] = final['seller sku code'].fillna("Unknown SKU")
+            final['order_item_status'] = final['order_item_status'].fillna("Not Found")
+            # ---------------------------------------------
+
             final['Net_Settlement'] = final['Forward_Amt'] + final['Reverse_Amt']
 
-            # 4. Profit & Return Analytics
+            # P&L Analytics
             final['Unit_Cost'] = final['seller sku code'].apply(get_sku_cost)
-            # Cost only if status is 'Delivered'
             final['Total_Cost'] = final.apply(lambda x: x['Unit_Cost'] if str(x['order_item_status']).strip().lower() == 'delivered' else 0, axis=1)
             final['Net_Profit'] = final['Net_Settlement'] - final['Total_Cost']
             
-            # Labeling Order Types
             def label_order(net):
                 if net == 0: return "RTO"
                 if net < 0: return "Customer Return"
@@ -94,9 +92,7 @@ if st.button("Generate Smart Analysis"):
             
             final['Order_Type'] = final['Net_Settlement'].apply(label_order)
 
-            # --- UI DASHBOARD DISPLAY ---
-            
-            # Row 1: Key Metrics
+            # --- UI DASHBOARD ---
             st.subheader("📊 Business Summary")
             c1, c2, c3, c4 = st.columns(4)
             c1.metric("Net Bank Payout", f"₹{final['Net_Settlement'].sum():,.0f}")
@@ -109,41 +105,28 @@ if st.button("Generate Smart Analysis"):
             c4.metric("Profit Margin", f"{margin:.1f}%")
 
             st.markdown("---")
-
-            # Row 2: Return Analysis
             st.subheader("📦 Return & RTO Status")
             r1, r2, r3 = st.columns(3)
             rto_c = len(final[final['Order_Type'] == "RTO"])
             ret_c = len(final[final['Order_Type'] == "Customer Return"])
             
             r1.write(f"**Total Orders Scanned:** {len(final)}")
-            r2.metric("RTO Count (Net 0)", f"{rto_c}", f"{(rto_c/len(final)*100):.1f}% Share", delta_color="inverse")
-            r3.metric("Cust. Returns (Negative)", f"{ret_c}", f"{(ret_c/len(final)*100):.1f}% Share", delta_color="inverse")
+            r2.metric("RTO (Net 0)", f"{rto_c}", f"{(rto_c/len(final)*100):.1f}% Share")
+            r3.metric("Returns (Neg)", f"{ret_c}", f"{(ret_c/len(final)*100):.1f}% Share")
 
-            st.markdown("---")
-
-            # Row 3: Data Preview
             st.subheader("Order-wise Breakup")
             ui_cols = ['sale_order_code', 'seller sku code', 'order_item_status', 'Order_Type', 'Net_Settlement', 'Net_Profit']
-            st.dataframe(final[ui_cols].style.applymap(
-                lambda x: 'color: red' if x in ['RTO', 'Customer Return'] else ('color: green' if x == 'Delivered & Paid' else None),
-                subset=['Order_Type']
-            ), use_container_width=True)
+            st.dataframe(final[ui_cols], use_container_width=True)
 
-            # --- DOWNLOAD SECTION ---
+            # --- DOWNLOAD ---
             buffer = io.BytesIO()
             with pd.ExcelWriter(buffer, engine='openpyxl') as writer:
                 final.to_excel(writer, index=False)
             
-            st.download_button(
-                label="📥 Download Detailed Excel Analysis",
-                data=buffer.getvalue(),
-                file_name="Aavoni_Complete_PL_Report.xlsx",
-                mime="application/vnd.ms-excel"
-            )
-            st.success("Bhai, report taiyar hai! Excel download kar lijiye.")
-
+            st.download_button("📥 Download Detailed Excel Analysis", data=buffer.getvalue(), 
+                               file_name="Aavoni_Final_PL.xlsx", mime="application/vnd.ms-excel")
+            st.success("Analysis Complete!")
         else:
-            st.error("Galti: Flow Report ya SKU Report nahi mil paayi. Check karein ki saari files sahi hain.")
+            st.error("Essential files (Flow/SKU) missing in the detection logic.")
     else:
-        st.warning("Please upload all 6 reports in the sidebar.")
+        st.warning("Kam se kam 4 reports upload karein.")
